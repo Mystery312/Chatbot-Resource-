@@ -8,50 +8,119 @@ echo "  Resource Management System Startup"
 echo "=========================================="
 echo ""
 
-# Check if virtual environment exists
-if [ -d ".venv" ]; then
-    echo "✓ Virtual environment found"
-    source .venv/bin/activate
+# Create logs directory if it doesn't exist
+mkdir -p logs
+
+# Check if virtual environment is already activated
+if [ -z "$VIRTUAL_ENV" ]; then
+    # Not activated, try to activate it
+    if [ -d "backend/.venv" ]; then
+        echo "✓ Activating virtual environment..."
+        source backend/.venv/bin/activate
+    elif [ -d ".venv" ]; then
+        echo "✓ Activating virtual environment..."
+        source .venv/bin/activate
+    else
+        echo "⚠ No virtual environment found. Using system Python."
+    fi
 else
-    echo "⚠ No virtual environment found. Using system Python."
+    echo "✓ Virtual environment already activated: $VIRTUAL_ENV"
 fi
 
-# Start backend
+# Verify Python is available
+if ! command -v python &> /dev/null; then
+    echo "❌ Python is not installed or not in PATH"
+    exit 1
+fi
+
+echo "Python version: $(python --version)"
 echo ""
+
+# Start backend
 echo "=========================================="
 echo "  Starting Backend API..."
 echo "=========================================="
 echo ""
 
-# Check if port 8000 is already in use
-if lsof -Pi :8000 -sTCP:LISTEN -t >/dev/null 2>&1 ; then
-    echo "⚠ Port 8000 already in use. Stopping existing process..."
-    kill $(lsof -ti:8000) 2>/dev/null
-    sleep 2
+# Use port 8001 to avoid conflicts with zombie processes on port 8000
+BACKEND_PORT=8001
+
+# Cleanup port 8001 if in use
+echo "Cleaning up port ${BACKEND_PORT}..."
+if lsof -Pi :${BACKEND_PORT} -sTCP:LISTEN -t >/dev/null 2>&1; then
+    PIDS=$(lsof -ti:${BACKEND_PORT})
+    if [ -n "$PIDS" ]; then
+        echo "  Killing processes on port ${BACKEND_PORT}: $PIDS"
+        echo $PIDS | xargs kill -9 2>/dev/null
+        sleep 2
+    fi
 fi
 
+echo "Port ${BACKEND_PORT} cleanup complete"
+echo ""
+
 cd backend
-python -m app.main > ../logs/backend.log 2>&1 &
+
+# Check if dependencies are installed
+if ! python -c "import fastapi" 2>/dev/null; then
+    echo "⚠ FastAPI not found. Installing dependencies..."
+    pip install -r requirements.txt
+fi
+
+# Start backend in background using uvicorn directly on port 8001
+echo "Starting backend process on port ${BACKEND_PORT}..."
+uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} &
 BACKEND_PID=$!
 cd ..
 
 echo "Backend PID: $BACKEND_PID"
 echo "Waiting for backend to start..."
+echo ""
 
-# Wait for backend with polling
-for i in {1..20}; do
-    sleep 0.5
-    curl -s http://localhost:8000/health > /dev/null 2>&1
-    if [ $? -eq 0 ]; then
-        echo "✅ Backend ready!"
+# Wait for backend with improved polling and process checking
+BACKEND_READY=false
+BACKEND_TIMEOUT=0
+MAX_TIMEOUT=30
+
+while [ $BACKEND_TIMEOUT -lt $MAX_TIMEOUT ]; do
+    sleep 1
+    BACKEND_TIMEOUT=$((BACKEND_TIMEOUT + 1))
+
+    # Check if process is still running
+    if ! kill -0 $BACKEND_PID 2>/dev/null; then
+        echo "❌ Backend process died (PID $BACKEND_PID)"
+        echo ""
+        echo "Recent backend logs:"
+        echo "---"
+        tail -50 logs/backend.log 2>/dev/null || echo "No logs found"
+        echo "---"
+        exit 1
+    fi
+
+    # Check if health endpoint responds on port 8001
+    if curl -s http://localhost:${BACKEND_PORT}/health > /dev/null 2>&1; then
+        echo "✅ Backend ready at http://localhost:${BACKEND_PORT}"
+        BACKEND_READY=true
+        sleep 1  # Extra safety delay
         break
+    fi
+
+    if [ $((BACKEND_TIMEOUT % 10)) -eq 0 ]; then
+        echo "  Waiting... ($BACKEND_TIMEOUT/$MAX_TIMEOUT seconds)"
     fi
 done
 
-# Verify backend is running
-curl -s http://localhost:8000/health > /dev/null 2>&1
-if [ $? -ne 0 ]; then
-    echo "❌ Failed to start backend. Check logs/backend.log"
+if [ "$BACKEND_READY" = false ]; then
+    echo "❌ Backend failed to start after $MAX_TIMEOUT seconds"
+    echo ""
+    echo "Checking if port ${BACKEND_PORT} is still in use:"
+    lsof -i :${BACKEND_PORT}
+    echo ""
+    echo "Recent backend logs:"
+    echo "---"
+    tail -50 logs/backend.log 2>/dev/null || echo "No logs found"
+    echo "---"
+    kill $BACKEND_PID 2>/dev/null
     exit 1
 fi
 
@@ -62,8 +131,31 @@ echo "  Starting Frontend..."
 echo "=========================================="
 echo ""
 
+# Check if npm is available
+if ! command -v npm &> /dev/null; then
+    echo "❌ Node.js/npm is not installed"
+    kill $BACKEND_PID 2>/dev/null
+    exit 1
+fi
+
 cd resource-hub-main
-npm run dev > ../logs/frontend.log 2>&1 &
+
+# Check if node_modules exist and vite is installed
+if [ ! -d "node_modules" ] || [ ! -f "node_modules/.bin/vite" ]; then
+    echo "⚠ node_modules not found or incomplete. Installing dependencies..."
+    npm install
+    echo "✓ Dependencies installed"
+fi
+
+# Verify vite is available
+if [ ! -f "node_modules/.bin/vite" ]; then
+    echo "❌ Vite not found after installation. Please run 'npm install' manually in resource-hub-main/"
+    cd ..
+    kill $BACKEND_PID 2>/dev/null
+    exit 1
+fi
+
+npm run dev &
 FRONTEND_PID=$!
 cd ..
 
@@ -71,23 +163,27 @@ echo "Frontend PID: $FRONTEND_PID"
 echo "Waiting for frontend to start..."
 
 # Wait for frontend with polling
+FRONTEND_READY=false
+FRONTEND_PORT=""
 for i in {1..40}; do
-    sleep 0.5
-    # Try common ports vite might use
+    sleep 1
     for port in 5173 8080 8081 8082; do
-        curl -s http://localhost:$port > /dev/null 2>&1
-        if [ $? -eq 0 ]; then
+        if curl -s http://localhost:$port > /dev/null 2>&1; then
             FRONTEND_PORT=$port
+            FRONTEND_READY=true
             break 2
         fi
     done
+    if [ $((i % 5)) -eq 0 ]; then
+        echo "  Waiting... ($i/40)"
+    fi
 done
 
-if [ -z "$FRONTEND_PORT" ]; then
-    echo "⚠ Frontend might still be starting. Check logs/frontend.log"
-    FRONTEND_PORT="5173 or 8080"
+if [ "$FRONTEND_READY" = false ]; then
+    echo "⚠ Frontend still starting, may be available shortly..."
+    FRONTEND_PORT="5173"
 else
-    echo "✅ Frontend ready on port $FRONTEND_PORT!"
+    echo "✅ Frontend ready at http://localhost:$FRONTEND_PORT"
 fi
 
 echo ""
@@ -97,8 +193,8 @@ echo "=========================================="
 echo ""
 echo "Access Points:"
 echo "  • Frontend:   http://localhost:$FRONTEND_PORT"
-echo "  • Backend:    http://localhost:8000"
-echo "  • API Docs:   http://localhost:8000/docs"
+echo "  • Backend:    http://localhost:${BACKEND_PORT}"
+echo "  • API Docs:   http://localhost:${BACKEND_PORT}/docs"
 echo ""
 echo "Process IDs:"
 echo "  • Backend:  $BACKEND_PID"
@@ -117,9 +213,9 @@ echo "=========================================="
 echo ""
 
 # Open browser if possible
-if [ -n "$FRONTEND_PORT" ] && [ "$FRONTEND_PORT" != "5173 or 8080" ]; then
-    echo "Opening browser..."
-    sleep 1
+if [ -n "$FRONTEND_PORT" ]; then
+    echo "Opening browser in 2 seconds..."
+    sleep 2
     if command -v open &> /dev/null; then
         open http://localhost:$FRONTEND_PORT
     elif command -v xdg-open &> /dev/null; then
@@ -127,6 +223,18 @@ if [ -n "$FRONTEND_PORT" ] && [ "$FRONTEND_PORT" != "5173 or 8080" ]; then
     fi
 fi
 
-echo "Press Ctrl+C to stop monitoring, or close this window."
+echo "System is running. Press Ctrl+C to stop all processes."
 echo ""
-tail -f logs/frontend.log
+
+# Keep script running and monitor processes
+while true; do
+    if ! kill -0 $BACKEND_PID 2>/dev/null; then
+        echo "❌ Backend process died. Exiting..."
+        kill $FRONTEND_PID 2>/dev/null
+        exit 1
+    fi
+    if ! kill -0 $FRONTEND_PID 2>/dev/null; then
+        echo "⚠ Frontend process died"
+    fi
+    sleep 5
+done
